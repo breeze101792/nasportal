@@ -82,8 +82,9 @@ NASPORTAL_SECURE_COOKIE=1 ./start.sh
   are editable in Settings.
 
 **App grid**
-- App/bookmark cards showing an icon (stored icon, or a live-fetched
-  favicon, or a letter fallback) and title; cards open the target URL.
+- App/bookmark cards showing an icon (the admin's stored icon, else the
+  app's own `favicon.ico`, else a letter fallback) and title; cards open the
+  target URL.
 - Each app stores a **list of URLs** (one per line in the form). The portal
   picks the best URL for every visitor based on their source IP — see
   *Network awareness* below.
@@ -103,12 +104,23 @@ NASPORTAL_SECURE_COOKIE=1 ./start.sh
 **Adding apps**
 - Add manually via a form (title, URL list, icon, group, description).
 - Drag-and-drop a browser URL onto the page to auto-scrape the target's
-  title, favicon, and description and pre-fill the form. A "Fetch
-  title/icon from URL" button in the form does the same for a typed URL.
-- Each app's icon falls back to a live fetch of `/api/favicon?url=…` when
-  the admin leaves the icon field blank. Resolved favicon URLs are cached
-  in `localStorage` so the same app's icon is reused across the home, the
-  `/app` management view, and reloads.
+  title and description and pre-fill the form. A "Fetch data from URL"
+  button in the form does the same for a typed URL.
+- **Icons resolve in the browser.** When the icon field is blank, the
+  browser probes the icon on every URL the app declares (the resolved one
+  first): `favicon.ico` in the app's directory, then the usual origin paths
+  (root favicons, the `/static` family, `/web`, `/assets/favicons`). If none
+  loads, it tries a CORS read of the page and the `<link rel="icon">` it
+  declares. The first that loads is shown; apps that allow neither show the
+  letter. Probing all of them matters when the portal's LAN
+  guess is not the address your browser can reach. The card's click target
+  follows the same check: it points at the first declared URL this browser
+  can actually reach. The
+  result is cached in `localStorage` for 7 days; a failure is retried after
+  15 minutes (backing off to a day). The server is never asked, so an icon
+  appears only if *that* browser can reach the app. Apps that serve their
+  icon somewhere else (Jellyfin, Plex: `/web/favicon.ico`) need the icon URL
+  pasted into the form.
 
 **Network awareness (per-visitor URL resolution)**
 
@@ -293,7 +305,7 @@ frontend/                      HTML/CSS/JS — no build step
   css/style.css
   js/
     api.js                     fetch wrapper, shared el()/safeUrl() helpers,
-                               faviconCache, resolveIcon, renderTopLinks
+                               faviconCache, resolveApp, renderTopLinks
     theme.js                   <head>-loaded theme bootstrap (no flash)
     portal.js                  home: search, grouped/compact/flow grid
     apps.js                    /app: CRUD form, drag-to-reorder, ping,

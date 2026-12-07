@@ -1,8 +1,10 @@
 // nasportal service worker — installable PWA offline shell.
 // Strategy:
 //   - precache the static shell at install (same-origin only)
-//   - same-origin GETs: stale-while-revalidate, so the app opens
-//     instantly and updates silently in the background
+//   - code (js/css): network-first with a cache fallback, so a reload
+//     after an upgrade always runs the new client
+//   - same-origin documents and images: stale-while-revalidate, so the
+//     app opens instantly and updates silently in the background
 //   - everything else (api calls, app launches, cross-origin): pass
 //     straight through to the network. We never cache /api/* because
 //     the JSON is the live source of truth.
@@ -33,7 +35,7 @@ self.addEventListener("install", (event) => {
   // miss, which is what we want: a broken install means the user
   // gets the previous SW (or no SW) rather than a half-cached app.
   event.waitUntil(
-    caches.open("nasportal-shell-v1").then((cache) => cache.addAll(PRECACHE))
+    caches.open("nasportal-shell-v2").then((cache) => cache.addAll(PRECACHE))
   );
   // Take over without waiting for old tabs to close — a long-running
   // portal should pick up the new SW promptly.
@@ -46,7 +48,7 @@ self.addEventListener("activate", (event) => {
   // leaving the old one behind.
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== "nasportal-shell-v1").map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k !== "nasportal-shell-v2").map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
@@ -59,7 +61,24 @@ self.addEventListener("fetch", (event) => {
   if (url.host !== SHELL_HOST) return;        // external: pass through
   if (url.pathname === "/sw.js" || url.pathname === "/manifest.json") return;
   if (url.pathname.startsWith("/api/")) return; // JSON is live; never cache
-  // Same-origin GET: stale-while-revalidate. Cache hit → respond
+  // Code is network-first: a reload must never keep running a cached
+  // api.js after the server was updated. Offline falls back to the cache.
+  if (url.pathname.startsWith("/js/") || url.pathname.startsWith("/css/")) {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.status === 200 && res.type === "basic") {
+            const copy = res.clone();
+            caches.open("nasportal-shell-v2").then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req))
+    );
+    return;
+  }
+
+  // Same-origin document/image: stale-while-revalidate. Cache hit → respond
   // immediately, then re-fetch in the background to refresh. Cache
   // miss → fetch, then put a copy in the cache for next time.
   event.respondWith(
@@ -70,7 +89,7 @@ self.addEventListener("fetch", (event) => {
           // errors would poison the cache and break offline loads.
           if (res && res.status === 200 && res.type === "basic") {
             const copy = res.clone();
-            caches.open("nasportal-shell-v1").then((cache) => cache.put(req, copy));
+            caches.open("nasportal-shell-v2").then((cache) => cache.put(req, copy));
           }
           return res;
         })

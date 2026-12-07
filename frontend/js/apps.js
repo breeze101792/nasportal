@@ -142,22 +142,22 @@ function row(a) {
   const dotClass = r ? (r.online ? "ok" : "down") : "";
   const statusText = r ? (r.online ? `up · ${r.latency_ms}ms` : "down") : "—";
 
-  // Icon: shared resolver (api.js → resolveIcon). Same logic as the
+  // Icon and link: shared resolver (api.js → resolveApp). Same logic as the
   // portal home — stored ``a.icon`` wins when set, otherwise the
-  // favicon URL is fetched live via /api/favicon and cached in the
-  // shared browser-side faviconCache (localStorage). The placeholder
-  // is a title-initial letter until the icon is known, then we swap
-  // in <img>. CSS (.app-row .icon) sets the rendered size to 32x32.
+  // browser probes ``favicon.ico`` on the app itself and caches the
+  // result in localStorage. The placeholder is a title-initial letter
+  // until the icon is known, then we swap in <img>. CSS (.app-row .icon)
+  // sets the rendered size to 32x32.
   //
-  // CRITICAL: resolveIcon → attachIcon does ``placeholder.replaceWith(img)``
+  // CRITICAL: resolveApp → setIcon does ``placeholder.replaceWith(img)``
   // and bails early if ``placeholder.parentNode`` is null. We must
   // mount the placeholder into ``left`` FIRST so the swap has somewhere
   // to land. (The portal does the same — it appends placeholder to
-  // ``.card`` before calling resolveIcon.)
+  // ``.card`` before calling resolveApp.)
   const left = el("div", {});
   const placeholder = el("div", { class: "icon-fallback", text: (a.title || "?").trim().charAt(0).toUpperCase() || "?" });
   left.appendChild(placeholder);
-  resolveIcon(a, placeholder);
+  const resolvedLink = resolveApp(a, placeholder);
   const mid = el("div", {},
     el("div", { style: "font-weight:500", text: a.title }),
     el("div", { class: "meta" },
@@ -171,13 +171,16 @@ function row(a) {
   // Open button follows settings.open_apps_in_new_tab: on → new tab (the
   // portal stays open in the background), off → same-tab navigation.
   // rel="noopener noreferrer" prevents the target page from reaching back
-  // to our window via window.opener. ``a.url`` is the *resolved* URL
-  // — the backend applies the 4-tier priority (same-net IP > domain >
-  // public IP > other-net IP) on /api/apps so the link points at the
-  // URL the current visitor would actually use, not the first raw
-  // entry in the URL list.
+  // to our window via window.opener. ``a.url`` is the server's resolved
+  // URL — a guess from the request's source address. The probe below
+  // replaces it with the first declared URL this browser can actually
+  // reach; a.url stays as the initial href until the probe answers.
   const openTarget = settings.open_apps_in_new_tab ? "_blank" : "_self";
-  right.appendChild(el("a", { class: "btn", href: safeUrl(a.url), target: openTarget, rel: "noopener noreferrer", text: "Open" }));
+  const openLink = el("a", { class: "btn", href: safeUrl(a.url), target: openTarget, rel: "noopener noreferrer", text: "Open" });
+  right.appendChild(openLink);
+  // The probe reports the first URL this browser can reach; use it as the
+  // click target. The server's resolved URL stays as the initial href.
+  resolvedLink.then((u) => { if (u) openLink.href = safeUrl(u); });
   if (auth.authed) {
     right.appendChild(el("button", { class: "btn", text: "Edit", onclick: () => openForm(a) }));
     right.appendChild(el("button", { class: "btn danger", text: "Delete", onclick: () => del(a) }));
@@ -733,6 +736,9 @@ async function submitForm(e) {
   try {
     if (editingId) {
       await api.put("/api/apps/" + encodeURIComponent(editingId), payload);
+      // The saved app may have a new icon or URL; drop its cached icon so
+      // the re-render below probes again instead of showing the old one.
+      clearIconCacheForApp(editingId);
     } else {
       await api.post("/api/apps", payload);
     }
@@ -798,6 +804,7 @@ async function del(app) {
   if (!confirm("Delete " + app.title + "?")) return;
   try {
     await api.del("/api/apps/" + encodeURIComponent(app.id));
+    clearIconCacheForApp(app.id);
     apps = apps.filter((a) => a.id !== app.id);
     delete pingResults[app.id];
     selected.delete(app.id);

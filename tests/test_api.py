@@ -366,9 +366,9 @@ def test_scrape_missing_url(client):
 
 
 # ---- icon field on add/update (no server-side auto-fetch) ----
-# Icon resolution is browser-side: the portal's /api/favicon endpoint
-# and the per-app render-time lookup (frontend/js/api.js → resolveIcon)
-# are how a missing icon becomes a real image. The server stores
+# Icon resolution is browser-side: the per-app render-time probe
+# (frontend/js/api.js → resolveApp → favicon.ico on the app itself)
+# is how a missing icon becomes a real image. The server stores
 # whatever the admin submitted in the icon field and never fills it in
 # from a scrape, because:
 #   * clearing the icon and saving would mysteriously refill it
@@ -380,7 +380,7 @@ def test_scrape_missing_url(client):
 
 def test_add_app_does_not_auto_fetch_icon_when_blank(client, monkeypatch):
     """An add with no icon must store icon="" — the scraper is NOT called.
-    Browser-side /api/favicon is what fills in the icon at render time."""
+    The browser probe is what fills in the icon at render time."""
     login(client)
     called = {"n": 0}
     def fake_scrape(url):
@@ -458,44 +458,6 @@ def test_update_app_preserves_icon_when_absent(client, monkeypatch):
     assert r.status_code == 200
     assert r.get_json()["icon"] == "https://i.example/icon.png"
     assert called["n"] == 0
-
-
-# ---- favicon endpoint (public — used by the portal home) ----
-def test_favicon_public_no_auth_needed(client):
-    """The favicon endpoint is public — guests on the portal home
-    need to fetch each app's favicon, and requiring login would
-    hide every icon for unauthenticated viewers."""
-    r = client.get("/api/favicon?url=https://example.com")
-    # The endpoint itself doesn't require auth; it may 200 with an
-    # empty favicon (the request fails) but never 401.
-    assert r.status_code != 401
-
-
-def test_favicon_returns_url_from_scraper(client, monkeypatch):
-    monkeypatch.setattr("routes.apps.scrape_url",
-                        lambda url: {"title": "T", "description": "D",
-                                     "favicon": "https://example.com/favicon.ico",
-                                     "url": url})
-    r = client.get("/api/favicon?url=https://example.com")
-    assert r.status_code == 200
-    assert r.get_json() == {"favicon": "https://example.com/favicon.ico"}
-
-
-def test_favicon_empty_url_returns_empty_favicon(client):
-    r = client.get("/api/favicon")
-    assert r.status_code == 200
-    assert r.get_json() == {"favicon": ""}
-
-
-def test_favicon_rejects_non_http_scheme(client):
-    """SSRF guard: a malicious caller can't probe file:// / gopher://
-    / etc. The endpoint mirrors the apps URL validation."""
-    r = client.get("/api/favicon?url=javascript:alert(1)")
-    assert r.status_code == 400
-    assert r.get_json()["error"] == "invalid_url_scheme"
-    r = client.get("/api/favicon?url=file:///etc/passwd")
-    assert r.status_code == 400
-    assert r.get_json()["error"] == "invalid_url_scheme"
 
 
 # ---- settings ----
@@ -1922,3 +1884,52 @@ def test_scan_expand_validates_port_range(client):
         })
         assert r.status_code == 400, (bad_port, r.get_json())
         assert r.get_json()["error"] == "invalid_port"
+
+
+# ---- icons resolve in the browser; the server is not asked --------------
+
+def test_favicon_endpoint_is_removed(client):
+    """Icons resolve entirely in the browser, so the old server-side lookup
+    is gone. Any shape of call must 404, not fall back to scraping."""
+    for path in ("/api/favicon", "/api/favicon?app=x", "/api/favicon?url=http://example.com"):
+        r = client.get(path)
+        assert r.status_code == 404, (path, r.status_code)
+
+
+def test_service_worker_precache_name_is_bumped(client):
+    """An installed PWA must drop the old api.js on activation, or it runs
+    the removed resolver for one load."""
+    r = client.get("/sw.js")
+    assert r.status_code == 200
+    body = r.get_data(as_text=True)
+    assert "nasportal-shell-v2" in body
+    assert "nasportal-shell-v1" not in body
+
+
+def test_apps_payload_lists_every_url_to_probe(client):
+    """The browser cannot know which of an app's URLs it can reach, so the
+    payload carries all of them: the resolved pick first, then the stored
+    urls, then the legacy single url that the resolver ignores once
+    structured urls exist."""
+    login(client)
+    r = client.post("/api/apps", json={
+        "title": "Truenas",
+        "urls": ["http://172.23.1.9/ui/dashboard"],
+    })
+    assert r.status_code == 201, r.get_json()
+    aid = r.get_json()["id"]
+    # The legacy field is only settable through an update with no urls, so
+    # write it straight into the store to reproduce the real data.
+    from storage import file_lock, load_json, save_json
+    with file_lock("apps.json"):
+        store = load_json("apps.json")
+        for a in store["apps"]:
+            if a["id"] == aid:
+                a["url"] = "http://10.31.1.9/ui/dashboard"
+        save_json("apps.json", store)
+
+    body = client.get("/api/apps").get_json()
+    app = next(a for a in body["apps"] if a["id"] == aid)
+    assert app["probe_urls"][0] == app["url"], app["probe_urls"]
+    assert "http://172.23.1.9/ui/dashboard" in app["probe_urls"]
+    assert "http://10.31.1.9/ui/dashboard" in app["probe_urls"], app["probe_urls"]

@@ -4,6 +4,8 @@ One test per page. ``test_app_page_shows_added_app`` is the regression for the
 bug where /app showed nothing because the raw /api/apps object (not its ``apps``
 array) was rendered.
 """
+import json
+
 import pytest
 
 pytest.importorskip("playwright")
@@ -19,8 +21,8 @@ def _setup_login(page, base_url, password="e2epw"):
     page.wait_for_url(f"{base_url}/")
 
 
-# Inline icon so a card for a fake host never triggers a favicon scrape
-# at render time (the /api/favicon fetch has no host to reach).
+# Inline icon so a card for a fake host never probes a real favicon.ico.
+# The probe is harmless but would add noise to the request assertions.
 _APP_ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4="
 
 
@@ -68,149 +70,471 @@ def test_app_page_shows_added_app(page, base_url):
     expect(page.locator("#groups")).to_contain_text("Sonarr")
 
 
-@pytest.mark.e2e
-def test_app_page_icon_uses_stored_or_cached_live(page, base_url):
-    """The /app row icon:
+# ---- icons --------------------------------------------------------------
+# An icon resolves entirely in the browser: the stored a.icon first, then
+# favicon.ico on the app's own origin. The portal is never asked.
 
-    1. Prefers the stored ``a.icon`` field (the URL the admin set when
-       adding the app — the one they know works).
-    2. Falls back to a live /api/favicon fetch when ``a.icon`` is
-       empty, and the resolved favicon URL is cached in the browser's
-       localStorage so a re-render or cross-page visit reuses the
-       same answer (no re-fetch).
-    """
+
+def _api_session(base_url, password="e2epw"):
     import requests
     s = requests.Session()
-    s.post(f"{base_url}/api/auth/login", json={"password": "e2epw"})
+    r = s.post(f"{base_url}/api/auth/login", json={"password": password})
+    assert r.status_code == 200, r.text
+    return s
 
-    # ---- Case 1: stored icon is used as-is, /api/favicon is NOT hit.
-    favicon_urls = []
-    page.on("response", lambda r: favicon_urls.append(r.url) if "/api/favicon" in (r.url or "") else None)
-    r = s.post(f"{base_url}/api/apps", json={
-        "title": "StoredIcon", "urls": [base_url],
-        # A real icon the test server serves — exercises the <img>
-        # load path without depending on a third-party site.
-        "icon": f"{base_url}/favicon.svg",
-    })
-    assert r.status_code == 201
 
-    page.goto(f"{base_url}/app")
-    page.evaluate("() => localStorage.removeItem('nasportal.favicons')")
-    page.reload()
-    page.wait_for_function(
-        "() => { const im = document.querySelector('#list .app-row .icon');"
-        "  return im && im.tagName === 'IMG' && im.getAttribute('src') &&"
-        "         im.getAttribute('src').endsWith('/favicon.svg'); }",
-        timeout=10_000,
-    )
-    img_src = page.locator("#list .app-row .icon").first.get_attribute("src")
-    assert img_src.endswith("/favicon.svg"), img_src
-    # No live fetch happened — the stored icon was used as-is.
-    assert len(favicon_urls) == 0, (
-        f"expected 0 /api/favicon calls when a.icon is set, saw {favicon_urls}"
+def _create_app(session, base_url, title, urls, icon=""):
+    r = session.post(f"{base_url}/api/apps", json={"title": title, "urls": urls, "icon": icon})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _card_icon(page):
+    return page.locator("#groups .card img.icon").first
+
+
+def _resources(page):
+    """Everything the page fetched, including images made by JS.
+
+    Playwright's request events do not report those, so resource timing is the
+    only reliable view of what the client asked for.
+    """
+    return page.evaluate(
+        "() => performance.getEntriesByType('resource').map((e) => e.name)"
     )
 
-    # ---- Case 2: no stored icon → live fetch, cached for re-renders.
-    r = s.post(f"{base_url}/api/apps", json={
-        "title": "LiveIcon", "urls": [base_url], "icon": "",
-    })
-    assert r.status_code == 201
 
-    page.goto(f"{base_url}/app")
-    page.evaluate("() => localStorage.removeItem('nasportal.favicons')")
-    page.reload()
-    page.wait_for_function(
-        "() => { const im = document.querySelectorAll('#list .app-row .icon');"
-        "  for (const i of im) { if (i.tagName === 'IMG' && i.getAttribute('src')) return true; }"
-        "  return false; }",
-        timeout=10_000,
-    )
-    after_first = len(favicon_urls)
-    assert after_first >= 1, f"expected at least 1 /api/favicon fetch, saw {after_first}"
+def _wait_for_hits(origin, more_than, timeout=10.0):
+    """Poll until the origin has served more than `more_than` requests."""
+    import time
+    deadline = time.monotonic() + timeout
+    while len(origin.hits) <= more_than and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return len(origin.hits)
 
-    # Re-render via the ping cycle. With the browser cache enabled,
-    # /api/favicon must NOT be re-hit for the LiveIcon row.
-    page.click("#pingBtn")
-    page.wait_for_function(
-        "() => { const im = document.querySelectorAll('#list .app-row .icon');"
-        "  for (const i of im) { if (i.tagName === 'IMG' && i.getAttribute('src')) return true; }"
-        "  return false; }",
-        timeout=10_000,
-    )
-    after_ping = len(favicon_urls)
-    assert after_ping == after_first, (
-        f"expected /api/favicon to be cached across re-renders, saw {after_first} -> {after_ping}"
+
+def _age_cache(page, ms):
+    page.evaluate(
+        "(delta) => { const k = 'nasportal.favicons.v2';"
+        "  const m = JSON.parse(localStorage.getItem(k) || '{}');"
+        "  for (const key of Object.keys(m)) m[key].at = Date.now() - delta;"
+        "  localStorage.setItem(k, JSON.stringify(m)); }",
+        ms,
     )
 
-    # Navigate to / and back to /app. The portal home's cards also
-    # use the same favicon cache (faviconCache in api.js is shared
-    # across all pages), so no extra /api/favicon fetch should fire.
+
+@pytest.mark.e2e
+def test_icon_stored_icon_wins_and_survives_rerender(page, base_url, icon_server):
+    """REQ-ICON-001, REQ-ICON-003: a stored icon that loads is used as-is,
+    and a re-render does not replace it with a probed favicon."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Stored", [f"{icon_server.url}/app1/"],
+                icon=f"{icon_server.url}/a.png")
+
     page.goto(f"{base_url}/")
-    page.wait_for_selector("#groups .card, #groups .empty", timeout=10_000)
-    page.goto(f"{base_url}/app")
-    page.wait_for_function(
-        "() => { const im = document.querySelectorAll('#list .app-row .icon');"
-        "  for (const i of im) { if (i.tagName === 'IMG' && i.getAttribute('src')) return true; }"
-        "  return false; }",
-        timeout=10_000,
+    expect(_card_icon(page)).to_have_attribute("src", f"{icon_server.url}/a.png")
+
+    page.reload()
+    expect(_card_icon(page)).to_have_attribute("src", f"{icon_server.url}/a.png")
+
+    probed = [h for h in icon_server.hits if h.endswith("favicon.ico")]
+    assert probed == [], f"stored icon must not probe, saw {probed}"
+
+
+@pytest.mark.e2e
+def test_icon_broken_stored_icon_falls_back(page, base_url, icon_server):
+    """REQ-ICON-002: a stored icon that fails to load falls through to the
+    app's favicon instead of stopping at the letter glyph."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Broken", [f"{icon_server.url}/app1/"],
+                icon=f"{icon_server.url}/missing.png")
+
+    page.goto(f"{base_url}/")
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
     )
-    after_tour = len(favicon_urls)
-    assert after_tour == after_first, (
-        f"expected /api/favicon to be cached across pages, saw {after_first} -> {after_tour}"
+    assert "/app1/favicon.ico" in icon_server.hits, icon_server.hits
+
+
+@pytest.mark.e2e
+def test_icon_candidates_are_client_derived(page, base_url, icon_server):
+    """REQ-ICON-024, REQ-ICON-025: the list is derived from the app URL in
+    the browser, and the portal backend is never asked for an icon."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "SubPath", [f"{icon_server.url}/app1/"])
+    _create_app(s, base_url, "RootPath", [f"{icon_server.url}/"])
+
+    page.goto(f"{base_url}/")
+    page.wait_for_selector("#groups .card img.icon", timeout=10_000)
+
+    assert "/app1/favicon.ico" in icon_server.hits, icon_server.hits
+    assert icon_server.hits.count("/favicon.ico") == 1, icon_server.hits
+    assert not [u for u in _resources(page) if "/api/favicon" in u], _resources(page)
+
+
+@pytest.mark.e2e
+def test_icon_probes_every_declared_url(page, base_url, icon_server, dead_icon_server):
+    """REQ-ICON-025: the resolver's URL is a guess made from the request's
+    source address, which can be a proxy's. The browser tries every URL the
+    app declares and keeps the first one that loads."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Multi", [
+        f"{dead_icon_server.url}/app1/",
+        f"{icon_server.url}/app1/",
+    ])
+
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
+    )
+    assert dead_icon_server.hits, "the first (dead) URL should have been probed"
+
+
+@pytest.mark.e2e
+def test_icon_falls_back_to_conventional_paths(page, base_url, dead_icon_server):
+    """REQ-ICON-025: when the icon is not at favicon.ico, the conventional
+    paths are tried — this is how Jellyfin, Plex and others are covered."""
+    s = _api_session(base_url)
+    dead_icon_server.serve("/web/favicon.ico")
+    _create_app(s, base_url, "Jellyfin", [f"{dead_icon_server.url}/jellyfin/"])
+
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{dead_icon_server.url}/web/favicon.ico"
     )
 
 
 @pytest.mark.e2e
-def test_app_page_icon_marks_failed_image_in_cache(page, base_url):
-    """When the browser can't load a cached favicon URL (404, CORS,
-    cross-network, content-type mismatch — any <img> error), the URL
-    must be marked as a known-bad lookup in localStorage. Otherwise
-    every re-render would build a new <img>, fire the error, revert
-    to the letter placeholder, and the user would see an endless
-    silent failure cycle with no diagnostic.
+def test_link_uses_the_first_reachable_url(page, base_url, icon_server, closed_url):
+    """REQ-ICON-029: the click target is the first declared URL this browser
+    can reach, not the server's pick."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Ordered", [
+        f"{closed_url}app1/",           # nothing listens here
+        f"{icon_server.url}/app1/",
+    ])
 
-    We test this by stubbing /api/favicon to return a URL that the
-    real server can't actually serve. The first render triggers the
-    fetch, the <img> errors, and the cache should now contain the
-    "none" sentinel. A re-render must not re-fetch.
-    """
-    import requests
-    s = requests.Session()
-    s.post(f"{base_url}/api/auth/login", json={"password": "e2epw"})
+    page.goto(f"{base_url}/")
 
-    s.post(f"{base_url}/api/apps", json={
-        "title": "BadIcon", "urls": [base_url], "icon": "",
-    })
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
+    )
+    expect(page.locator("#groups .card .card-hit").first).to_have_attribute(
+        "href", f"{icon_server.url}/app1/"
+    )
+
+
+@pytest.mark.e2e
+def test_icon_does_not_depend_on_fetch(page, base_url, icon_server, closed_url):
+    """REQ-ICON-026: browsers restrict fetch to private addresses from a
+    public page, but <img> is not restricted. The icon must still load, and
+    its load must still decide the click target."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "PrivateNet", [
+        f"{closed_url}app1/",
+        f"{icon_server.url}/app1/",
+    ])
+    port = icon_server.url.rsplit(":", 1)[1]
+    page.add_init_script(f"""
+      (() => {{
+        const realFetch = window.fetch.bind(window);
+        window.fetch = (u, o) => (String(u).includes(":{port}/")
+          ? Promise.reject(new TypeError("blocked by private-network policy"))
+          : realFetch(u, o));
+      }})();
+    """)
+
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
+    )
+    expect(page.locator("#groups .card .card-hit").first).to_have_attribute(
+        "href", f"{icon_server.url}/app1/"
+    )
+
+
+@pytest.mark.e2e
+def test_icon_skips_a_hanging_url(page, base_url, icon_server, slow_url):
+    """REQ-ICON-031: a host that never answers must not stall the sequence.
+    Its first candidate times out, the rest of that URL is skipped, and the
+    next declared URL is used."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Hanging", [
+        f"{slow_url}app1/",            # accepts the connection, never answers
+        f"{icon_server.url}/app1/",
+    ])
+
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico", timeout=25_000
+    )
+    expect(page.locator("#groups .card .card-hit").first).to_have_attribute(
+        "href", f"{icon_server.url}/app1/", timeout=25_000
+    )
+
+
+@pytest.mark.e2e
+def test_icon_discovers_a_declared_icon_through_cors(page, base_url, cors_icon_server):
+    """REQ-ICON-032: when the app allows CORS, the client reads its HTML and
+    uses the <link rel=icon> the page declares, even at a custom path."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Cors", [f"{cors_icon_server.url}/app/"])
+
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{cors_icon_server.url}/odd/spot.png", timeout=15_000
+    )
+    expect(page.locator("#groups .card .card-hit").first).to_have_attribute(
+        "href", f"{cors_icon_server.url}/app/"
+    )
+
+
+@pytest.mark.e2e
+def test_icon_app_dir_beats_origin_root(page, base_url, icon_server):
+    """REQ-ICON-025: for a subpath app, the origin root often serves a
+    different app's icon, so it must not be tried first."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Sub", [f"{icon_server.url}/app1/"])
+
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
+    )
+    assert "/favicon.ico" not in icon_server.hits, icon_server.hits
+
+
+@pytest.mark.e2e
+def test_icon_none_shows_letter_then_retries_after_ttl(page, base_url, dead_icon_server):
+    """REQ-ICON-005, REQ-ICON-026, REQ-ICON-014: an app this browser cannot
+    reach shows the letter, the miss is cached with a timestamp, and it is
+    retried once the TTL expires."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Dead", [f"{dead_icon_server.url}/app1/"])
+
+    page.goto(f"{base_url}/")
+    expect(page.locator("#groups .icon-fallback")).to_be_visible()
+    page.wait_for_function("() => !!localStorage.getItem('nasportal.favicons.v2')", timeout=10_000)
+
+    probed = list(dead_icon_server.hits)
+    assert "/app1/favicon.ico" in probed and "/favicon.ico" in probed, probed
+
+    entry = page.evaluate(
+        "() => { const m = JSON.parse(localStorage.getItem('nasportal.favicons.v2') || '{}');"
+        "  return Object.values(m)[0] || null; }"
+    )
+    assert entry and entry["v"] == "" and entry["tries"] >= 1, entry
+    now_ms = page.evaluate("() => Date.now()")
+    assert entry["at"] <= now_ms and entry["at"] > now_ms - 60_000, entry
+
+    # A second render inside the TTL must not probe again.
+    page.reload()
+    page.wait_for_selector("#groups .card", timeout=10_000)
+    page.wait_for_timeout(700)
+    assert len(dead_icon_server.hits) == len(probed), (
+        f"expected no re-probe within TTL, {len(probed)} -> {len(dead_icon_server.hits)}"
+    )
+
+    # Age the entry past the 15 min base TTL, then render again.
+    _age_cache(page, 16 * 60 * 1000)
+    page.reload()
+    page.wait_for_selector("#groups .card", timeout=10_000)
+    assert _wait_for_hits(dead_icon_server, len(probed)) > len(probed), (
+        f"expected a retry after the TTL, hits stayed at {len(probed)}"
+    )
+
+
+@pytest.mark.e2e
+def test_icon_empty_ttl_doubles_with_failures(page, base_url, dead_icon_server):
+    """REQ-ICON-014: repeated failures back off (15 min, 30, 60, …), so a
+    dead host is not probed on every render."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Dead", [f"{dead_icon_server.url}/app1/"])
+
+    page.goto(f"{base_url}/")
+    page.wait_for_function("() => !!localStorage.getItem('nasportal.favicons.v2')", timeout=10_000)
+    baseline = len(dead_icon_server.hits)
+    assert baseline >= 1
+
+    # Pretend this app has failed three times: the TTL is now 60 min.
+    page.evaluate(
+        "() => { const k = 'nasportal.favicons.v2';"
+        "  const m = JSON.parse(localStorage.getItem(k) || '{}');"
+        "  for (const key of Object.keys(m)) { m[key].tries = 3; m[key].at = Date.now() - 59 * 60 * 1000; }"
+        "  localStorage.setItem(k, JSON.stringify(m)); }"
+    )
+    page.reload()
+    page.wait_for_selector("#groups .card", timeout=10_000)
+    page.wait_for_timeout(700)
+    assert len(dead_icon_server.hits) == baseline, "a 59-minute-old entry is still fresh at tries=3"
+
+    page.evaluate(
+        "() => { const k = 'nasportal.favicons.v2';"
+        "  const m = JSON.parse(localStorage.getItem(k) || '{}');"
+        "  for (const key of Object.keys(m)) { m[key].tries = 3; m[key].at = Date.now() - 61 * 60 * 1000; }"
+        "  localStorage.setItem(k, JSON.stringify(m)); }"
+    )
+    page.reload()
+    page.wait_for_selector("#groups .card", timeout=10_000)
+    assert _wait_for_hits(dead_icon_server, baseline) > baseline, "a 61-minute-old entry must expire"
+
+
+@pytest.mark.e2e
+def test_icon_one_probe_across_navigation(page, base_url, icon_server):
+    """REQ-ICON-015: a cached hit is reused on another page and on reload."""
+    _setup_login(page, base_url)
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Cached", [f"{icon_server.url}/app1/"])
+
+    page.goto(f"{base_url}/")
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
+    )
+    def icon_hits():
+        return [h for h in icon_server.hits if h.endswith("favicon.ico")]
+
+    first = len(icon_hits())
 
     page.goto(f"{base_url}/app")
-    page.evaluate("() => localStorage.removeItem('nasportal.favicons')")
-    # Stub the live favicon fetch to hand back a URL that 404s.
-    page.route("**/api/favicon*", lambda route: route.fulfill(
-        status=200, content_type="application/json",
-        body='{"favicon": "http://127.0.0.1:1/never-served.png"}',
-    ))
-    page.reload()
-    # Wait for the <img> to attempt the load and the error handler
-    # to mark the URL as a known-bad lookup in localStorage.
+    page.wait_for_selector("#list .app-row img.icon", timeout=10_000)
+    page.goto(f"{base_url}/")
+    page.wait_for_selector("#groups .card img.icon", timeout=10_000)
+
+    assert len(icon_hits()) == first, (
+        f"expected one probe across navigation, {first} -> {icon_hits()}"
+    )
+
+
+@pytest.mark.e2e
+def test_icon_old_cache_key_cannot_suppress(page, base_url, icon_server):
+    """REQ-ICON-017: a v1 entry with the none sentinel must not hide the
+    icon after the upgrade."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Upgraded", [f"{icon_server.url}/app1/"])
+    app_url = f"{icon_server.url}/app1/"
+
+    payload = json.dumps({app_url: "\u0000none"})
+    page.add_init_script(
+        f"localStorage.setItem('nasportal.favicons', {json.dumps(payload)});"
+    )
+    page.goto(f"{base_url}/")
+
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
+    )
+
+
+@pytest.mark.e2e
+def test_icon_save_clears_the_cached_miss(page, base_url, dead_icon_server):
+    """REQ-ICON-016: saving an app drops its cached result, so a freshly
+    working icon appears without waiting out the 15 min TTL."""
+    _setup_login(page, base_url)
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Cold", [f"{dead_icon_server.url}/app1/"])
+
+    page.goto(f"{base_url}/app")
+    expect(page.locator("#list .app-row .icon-fallback").first).to_be_visible()
+    page.wait_for_function("() => !!localStorage.getItem('nasportal.favicons.v2')", timeout=10_000)
+
+    # The app starts serving its icon, then the admin saves the row.
+    dead_icon_server.serve("/app1/favicon.ico")
+    page.locator("#list .app-row").first.get_by_role("button", name="Edit").click()
+    page.fill("#f-title", "Cold again")
+    page.click("#appForm button[type=submit]")
+
     page.wait_for_function(
-        "() => { const m = JSON.parse(localStorage.getItem('nasportal.favicons') || '{}');"
-        "  return Object.values(m).some(v => v === ' none'); }",
+        "(src) => { const im = document.querySelector('#list .app-row img.icon');"
+        "  return im && im.getAttribute('src') === src; }",
+        arg=f"{dead_icon_server.url}/app1/favicon.ico",
         timeout=10_000,
     )
-    # The row should show the letter placeholder, not a broken image.
-    assert page.locator("#list .app-row .icon-fallback").first.is_visible()
-    # No retry: a re-render via the ping cycle must not hit /api/favicon
-    # again for this URL — it's known-bad.
-    favicon_calls = []
-    page.on("response", lambda r: favicon_calls.append(r.url) if "/api/favicon" in (r.url or "") else None)
-    page.click("#pingBtn")
-    page.wait_for_function(
-        "() => document.querySelectorAll('#list .app-row .icon-fallback').length > 0",
-        timeout=10_000,
+
+
+@pytest.mark.e2e
+def test_icon_data_uri_needs_no_probe(page, base_url, icon_server):
+    """REQ-ICON-001: an inline data: icon renders as-is."""
+    s = _api_session(base_url)
+    _create_app(s, base_url, "Inline", [f"{icon_server.url}/app1/"], icon=_APP_ICON)
+
+    page.goto(f"{base_url}/")
+    expect(_card_icon(page)).to_have_attribute("src", _APP_ICON)
+    assert icon_server.hits == [], icon_server.hits
+
+
+@pytest.mark.e2e
+def test_icon_broken_data_uri_uses_short_key_and_falls_back(page, base_url, icon_server):
+    """REQ-ICON-002: a broken data: icon is remembered under a constant key,
+    never under its multi-KB URI, and resolution continues."""
+    s = _api_session(base_url)
+    app = _create_app(
+        s, base_url, "BadInline", [f"{icon_server.url}/app1/"],
+        icon="data:image/png;base64,AAAA",
     )
-    assert len(favicon_calls) == 0, (
-        f"expected no re-fetch for known-bad favicon URL, saw {favicon_calls}"
+
+    page.goto(f"{base_url}/")
+    expect(_card_icon(page)).to_have_attribute(
+        "src", f"{icon_server.url}/app1/favicon.ico"
     )
+
+    keys = page.evaluate(
+        "() => Object.keys(JSON.parse(localStorage.getItem('nasportal.favicons.v2') || '{}'))"
+    )
+    assert any(k == f"icon:{app['id']}|d" for k in keys), keys
+    assert not any("base64,AAAA" in k for k in keys), keys
+
+
+@pytest.mark.e2e
+def test_icon_two_placeholders_share_one_probe(page, base_url, icon_server):
+    """REQ-ICON-018: two placeholders for one app in the same pass share a
+    single probe sequence."""
+    s = _api_session(base_url)
+    page.goto(f"{base_url}/")  # page first, so the new app is not rendered
+    app = _create_app(s, base_url, "Shared", [f"{icon_server.url}/app1/"])
+
+    page.evaluate(
+        """async (app) => {
+             const mk = () => {
+               const d = document.createElement('div');
+               d.className = 'icon-fallback';
+               document.body.appendChild(d);
+               return d;
+             };
+             const a = mk();
+             const b = mk();
+             await Promise.all([resolveApp(app, a), resolveApp(app, b)]);
+           }""",
+        app,
+    )
+    assert icon_server.hits.count("/app1/favicon.ico") == 1, icon_server.hits
+
+
+@pytest.mark.e2e
+def test_icon_detached_placeholder_inserts_nothing(page, base_url, icon_server):
+    """REQ-ICON-028: a placeholder that has no parent is never replaced, so
+    a superseded render cannot inject a stray node."""
+    s = _api_session(base_url)
+    page.goto(f"{base_url}/")
+    app = _create_app(s, base_url, "Detached", [f"{icon_server.url}/app1/"])
+
+    before = page.evaluate("() => document.querySelectorAll('img.icon').length")
+    page.evaluate(
+        """async (app) => {
+             const d = document.createElement('div');
+             d.className = 'icon-fallback';
+             await resolveApp(app, d);
+             window.__detached = d;
+           }""",
+        app,
+    )
+    after = page.evaluate("() => document.querySelectorAll('img.icon').length")
+
+    assert after == before
+    assert page.evaluate("() => window.__detached.querySelector('img') === null")
 
 
 @pytest.mark.e2e

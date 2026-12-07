@@ -153,16 +153,21 @@ function card(a, showGroup) {
   // overlay covers the card, so the whole card stays clickable, and
   // the secondary link is layered above it.
   const c = el("div", { class: "card", title: a.description || a.title });
-  c.appendChild(el("a", { class: "card-hit", href, target: linkTarget,
-    rel: "noopener noreferrer", "aria-label": a.title || a.description || "Open app" }));
+  const hit = el("a", { class: "card-hit", href, target: linkTarget,
+    rel: "noopener noreferrer", "aria-label": a.title || a.description || "Open app" });
+  c.appendChild(hit);
   // Icon priority:
-  //   1. stored `a.icon` (admin set it) — use as-is
-  //   2. otherwise fetch /api/favicon?url=… at render time, with
-  //      an in-memory cache so the same host isn't scraped twice
+  //   1. stored `a.icon` (admin set it) — used while it loads
+  //   2. otherwise probe favicon.ico on the app itself (app dir, then
+  //      origin root); only the browser can say whether it is reachable
   //   3. on error / no result, fall back to a letter glyph
+  //
+  // resolveApp also reports which of the app's URLs this browser can reach,
+  // and that URL becomes the click target — the server's pick is only a
+  // guess from the request's source address.
   const placeholder = el("div", { class: "icon-fallback", text: (a.title || "?").trim().charAt(0).toUpperCase() || "?" });
   c.appendChild(placeholder);
-  resolveIcon(a, placeholder);
+  resolveApp(a, placeholder).then((u) => { if (u) hit.href = safeUrl(u); });
   c.appendChild(el("div", { class: "title", text: a.title }));
   if (badge) c.appendChild(el("div", { class: "card-kind", text: badge }));
   if (showGroup && a.group) c.appendChild(el("div", { class: "card-group", text: a.group }));

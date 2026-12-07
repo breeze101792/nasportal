@@ -39,9 +39,9 @@ def _valid_icon(u):
 
 
 def _fetch_favicon(urls):
-    """Deprecated: server-side favicon auto-fill was removed — per-visitor
-    icon resolution is browser-side (frontend/js/api.js → resolveIcon →
-    /api/favicon). Kept as a stub so any out-of-tree caller importing
+    """Deprecated: server-side favicon auto-fill was removed. Icon
+    resolution is entirely browser-side (frontend/js/api.js → resolveApp).
+    Kept as a stub so any out-of-tree caller importing
     ``backend.routes.apps._fetch_favicon`` keeps working (returns "")."""
     return ""
 
@@ -214,6 +214,30 @@ def _urls_from_legacy_shape(data) -> list:
     return out
 
 
+def _probe_urls(app, resolved):
+    """Every URL the browser may try for this app, resolved URL first.
+
+    The resolver's pick is a guess from the request's source address, which
+    can be a proxy's or a docker bridge; the browser is the only party that
+    knows which URL it can actually reach. So the client gets the full list,
+    including the legacy single ``url`` field, which the resolver ignores
+    once structured ``urls`` exist.
+    """
+    out = []
+
+    def add(u):
+        u = (u or "").strip()
+        if u and u not in out:
+            out.append(u)
+
+    if resolved:
+        add(resolved.get("url"))
+    for u in (app.get("urls") or []):
+        add(u)
+    add(app.get("url"))
+    return out
+
+
 def _resolve_apps(apps, user_ip, translation, *, filter_untranslatable=False,
                   show_alternate=False, networks=None):
     """Apply the 4-tier URL priority to every app and return a list
@@ -244,6 +268,7 @@ def _resolve_apps(apps, user_ip, translation, *, filter_untranslatable=False,
         resolved = resolve_url(a, user_ip, translation, networks)
         entry = dict(a)
         entry["resolved"] = resolved
+        entry["probe_urls"] = _probe_urls(a, resolved)
         # When the resolver returned a real URL, use it as `url` —
         # the Open button on /app and the link on the portal home
         # both read this field. The legacy single-`url` apps
@@ -298,8 +323,8 @@ def add_app():
 
     # The icon field is whatever the admin submitted (possibly empty).
     # We do NOT auto-fill here: per-visitor icon resolution is browser-side
-    # (frontend/js/api.js → resolveIcon → /api/favicon) and the admin's
-    # server-side stored icon is meant to be a deliberate override.
+    # (frontend/js/api.js → resolveApp) and the admin's stored icon is
+    # meant to be a deliberate override.
     # Storing a server-scraped favicon in apps.json pollutes the form
     # (clearing the field and saving would mysteriously refill it) and
     # gives the wrong picture on networks where the admin can't reach
@@ -516,28 +541,6 @@ def parse_endpoint():
     if isinstance(raw, list):
         return jsonify([parse_url(u, networks) for u in raw])
     return jsonify([parse_url(u, networks) for u in _split_url_lines(raw)])
-
-
-@apps_bp.get("/favicon")
-def favicon_endpoint():
-    """Return the favicon URL for a given page URL. Public — the
-    portal home calls this once per app to fetch each app's favicon
-    at render time. The in-memory cache on the frontend makes
-    repeat hits for the same host free, and any visitor can already
-    navigate to the same URL via the card link, so the SSRF surface
-    is the same as the resolved endpoint's URL surface.
-
-    The URL is validated as http(s) so a malicious caller can't
-    probe ``file://`` / ``gopher://`` / etc. The scraper does its
-    own timeout/redirect handling and swallows exceptions, so a
-    flaky target never breaks the portal home."""
-    url = (request.args.get("url") or "").strip()
-    if not url:
-        return jsonify({"favicon": ""})
-    if not _valid_app_url(url):
-        return jsonify({"error": "invalid_url_scheme"}), 400
-    result = scrape_url(url)
-    return jsonify({"favicon": result.get("favicon", "")})
 
 
 @apps_bp.get("/apps/resolved")

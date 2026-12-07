@@ -783,7 +783,7 @@ form .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .app-row .sel { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
 
 /* App-row icon. Same shared .icon / .icon-fallback shape as the
-   portal's cards, so resolveIcon (defined in api.js) renders the
+   portal's cards, so resolveApp (defined in api.js) renders the
    <img> / placeholder identically on the home page and the /app
    management view. The /app just styles it 32x32 instead of 40x40
    to fit the row's first column. */

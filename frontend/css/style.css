@@ -102,6 +102,9 @@ body::after {
   background-repeat: no-repeat;
   z-index: -2;
 }
+/* The body box sits above body::after; an opaque body background hides the
+   wallpaper (and leaves a band showing where the body is offset by a margin). */
+:root[data-wp] body { background-color: transparent; }
 
 /* Flat solid scrim — wallpaper is a faint ambient grain behind it.
    Suppressed when ``data-bg-custom`` is set, so the admin's custom

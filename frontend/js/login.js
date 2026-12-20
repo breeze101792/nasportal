@@ -1,7 +1,13 @@
 // Login / first-run setup. On first run (no password set) the same form sets
 // the initial admin password; otherwise it logs in.
 async function init() {
-  const auth = await authState();
+  const [settings, auth] = await Promise.all([
+    api.get("/api/settings"),
+    authState(),
+  ]);
+  applyTheme(settings.theme);
+  applyWallpaper(settings.wallpaper);
+  applyBackgroundColor(settings.background_color);
   const isSetup = auth.setup_required;
   setText(document.getElementById("title"), isSetup ? "Set up your portal" : "Login");
   setText(document.getElementById("subtitle"),
